@@ -117,8 +117,7 @@ namespace HsBgAI.Ai.Llm
         private static string _badKey = "";
         private static readonly HashSet<string> _badIds = new HashSet<string>();
 
-        // 卖牌节制：每回合最多成功卖出 MaxSellPerTurn 次，且只允许卖满场时身材最弱的 1–2 只（核心/金色保护）
-        private const int MaxSellPerTurn = 1;
+        // 卖牌逻辑同原版：开启 allow_sell 时所有场上随从都可作为卖牌候选，不限制次数/身材/核心保护
         private static string _sellTurnKey = "";
         private static int _sellTurnCount;
 
@@ -630,30 +629,10 @@ namespace HsBgAI.Ai.Llm
             if (_badKey != badKeyNow) { _badKey = badKeyNow; _badIds.Clear(); }
             if (_sellTurnKey != badKeyNow) { _sellTurnKey = badKeyNow; _sellTurnCount = 0; }
 
-            // 热门阵容与角色先算：用于场内保护（热门阵容核心牌不给卖，避免模型拆核心）
+            // 热门阵容与角色先算：用于给模型标注核心/配件角色
             var hotComps = BuildCompInfo(board, hand, out var compRoles);
 
-            // 卖牌候选资格：仅当开启卖牌、场面已满(>=7)、本回合还没卖过时，才开放给“身材最弱的 2 只、非核心、非金色”
-            // 实测 glm-4-flash 会为了“腾格补核心”反复卖 b1（15:55-16:01 一回合卖 7 次），必须用代码卡住。
-            var sellAllowedEids = new HashSet<int>();
-            if (_cfg.AllowSell && _sellTurnCount < MaxSellPerTurn && board.Count >= 7)
-            {
-                var ranked = new List<(int eid, int stat)>();
-                foreach (var c in board)
-                {
-                    var be = c?.GetEntity();
-                    if (be == null) continue;
-                    try
-                    {
-                        string cid = be.GetCardId();
-                        if (!string.IsNullOrEmpty(cid) && compRoles != null && compRoles.TryGetValue(cid, out var role) &&
-                            role != null && role.StartsWith("核心")) continue;
-                        ranked.Add((be.GetEntityId(), be.GetRealTimeAttack() + be.GetCurrentHealth()));
-                    }
-                    catch { }
-                }
-                foreach (var r in ranked.OrderBy(x => x.stat).Take(2)) sellAllowedEids.Add(r.eid);
-            }
+            // 卖牌候选同原版：所有场上随从都开放给模型选择（不限制最弱2只/次数/核心保护）
 
             var boardArr = new JArray();
             var handArr = new JArray();
@@ -672,8 +651,7 @@ namespace HsBgAI.Ai.Llm
                 boardArr.Add(CardView(c, id, true));
                 sig.Append("B").Append(e.GetEntityId());
                 try { sig.Append(':').Append(e.GetRealTimeAttack()).Append('/').Append(e.GetCurrentHealth()); } catch { }
-                if (_cfg.AllowSell && _sellTurnCount < MaxSellPerTurn && sellAllowedEids.Contains(e.GetEntityId()) &&
-                    HasOption(options, c) && !IsBad("sell", c))
+                if (_cfg.AllowSell && HasOption(options, c) && !IsBad("sell", c))
                 {
                     choices.Add(new LlmChoice
                     {
@@ -1590,7 +1568,7 @@ namespace HsBgAI.Ai.Llm
                     "1) summary：不超过40字的本局结论；\n" +
                     "2) lessons：最多2条、每条不超过45字、下次可直接执行的具体教训；\n" +
                     "3) tuning：只写需要微调的参数（最多3个），值为调整后的新绝对值；没有把握或不应改就输出 {}。\n" +
-                    "调参原则：必须由数据支撑（例如 end_turn_gold 显示大量铸币闲置→提高 refresh_max 或降低 refresh_reserve；升本明显过晚→调低 upgrade5_turn/upgrade6_turn；刷新很多却越刷越弱→提高 buy_threshold；频繁卖牌换小牌→提高 sell_margin；阵容不聚焦→提高 core_bonus/support_bonus；凑对子/三连慢→提高 pair_bonus/triple_bonus）。\n" +
+                    "调参原则：必须由数据支撑（例如 end_turn_gold 显示大量铸币闲置→提高 refresh_max 或降低 refresh_reserve；升本明显过晚→调低 upgrade5_turn/upgrade6_turn；刷新很多却越刷越弱→提高 buy_threshold；阵容不聚焦→提高 core_bonus/support_bonus；凑对子/三连慢→提高 pair_bonus/triple_bonus）。\n" +
                     "不要同时反向调整；不确定就不改。站位/选目标/出牌顺序属于代码逻辑，参数改不了，若发现问题写进 lessons 供人工参考。\n" +
                     "只输出 JSON：{\"summary\":\"...\",\"lessons\":[\"...\"],\"tuning\":{\"参数名\":数值}}，不要输出其他内容。";
 

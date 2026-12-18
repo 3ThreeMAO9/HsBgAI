@@ -486,119 +486,48 @@ namespace HsBgAI.Tools
         }
 
         /// <summary>
-        /// 满场面卖随从（不限制每回合次数）：
-        ///  - 攒钱升本期间不卖；
-        ///  - 场面必须已满 7 只，且手上有买得起、能打出的随从；
-        ///  - 只卖场上最弱且不受保护的随从（核心/对子/嘲讽/亡语/复生不卖）；
-        ///  - 手牌最强的随从必须明显强于最弱可卖随从才卖，避免无意义换牌。
-        /// 防乱卖靠“更强才换 + 保护门禁”，不再用次数硬上限。
+        /// 满场面卖随从（原版逻辑）
         /// </summary>
+        /// <returns></returns>
         public static bool SellCardWhenFull()
         {
             if (!TryGetOptions(out var gameState, out var options)) return false;
-            SyncRuleTurnState();
-            if (IsSavingForUpgrade()) return false;
+            List<Card> sellCards = GameInfoUtils.GetBuyOrSellCards(2);
+            if (sellCards == null) return false;
             List<Card> ownMinions = GameInfoUtils.OwnMinions;
             List<Card> ownHands = GameInfoUtils.OwnHands;
             if (ownMinions == null || ownHands == null) return false;
-            if (ownMinions.Count < 7) return false;
-
-            var ctx = RuleHeuristics.BuildCompContext(ownMinions, ownHands);
-            int mana = GameInfoUtils.OwnMana;
-            Card bestHand = null;
-            double bestScore = double.MinValue;
-            foreach (var h in ownHands)
-            {
-                var he = h?.GetEntity();
-                if (he == null || !he.IsMinion()) continue;
-                if (CardCost(h) > mana) continue;
-                if (GameInfoUtils.GetOptionIndexFromCard(options, h) < 0) continue;
-                double s = RuleHeuristics.CardScore(he, ctx);
-                if (s > bestScore) { bestScore = s; bestHand = h; }
-            }
-            if (bestHand == null) return false;
-            return TrySellWeakestFor(gameState, options, bestHand, ctx);
-        }
-
-        /// <summary>为手牌 handCard 腾格：卖掉场上最弱的可卖随从（需明显弱于手牌；不限每回合次数）</summary>
-        private static bool TrySellWeakestFor(GameState gameState, List<Network.Options.Option> options, Card handCard, RuleHeuristics.CompContext ctx)
-        {
-            var boardAll = GameInfoUtils.OwnMinions;
-            if (boardAll == null || boardAll.Count < 7) return false;
-            // 本回合刚从手牌打出的随从不能被当成“最弱可卖”：满场时打一张→下一轮立刻卖→再打下一张，
-            // 会形成 play→sell 循环（2026-12-18 BB5C3C2E 回9：发射机/催眠/蛛魔 打完即卖，还赔上一只 16/18 旱地元素）
-            var board = boardAll.Where(c => c?.GetEntity() != null && !_rulePlayedThisTurn.Contains(c.GetEntity().GetEntityId())).ToList();
-            var weakest = RuleHeuristics.PickWeakestSellable(board, ctx);
-            if (weakest?.GetEntity() == null)
-            {
-                if (board.Count < boardAll.Count)
-                {
-                    LogPrintUtils.Info(Utils.GetCallingMethod(),
-                        $"场面已满，但可卖候选全是本回合刚打出的随从（{_rulePlayedThisTurn.Count} 张受保护），不卖");
-                }
+            if (ownMinions.Count < 7 || !ownHands.Any(x => x.GetEntity().IsMinion()))
                 return false;
-            }
 
-            var handEntity = handCard?.GetEntity();
-            if (handEntity == null) return false;
-            double handScore = RuleHeuristics.CardScore(handEntity, ctx);
-            double boardScore = RuleHeuristics.CardScore(weakest.GetEntity(), ctx);
-            if (handScore <= boardScore + RuleTuning.SellMargin)
+            foreach (Card card in sellCards)
             {
-                LogPrintUtils.Info(Utils.GetCallingMethod(),
-                    $"场面已满，但手牌【{handEntity.GetName()}】({handScore:F1}) 不比最弱可卖【{weakest.GetEntity().GetName()}】({boardScore:F1}) 强，不卖");
-                return false;
-            }
-
-            List<Card> sellCards = GameInfoUtils.GetBuyOrSellCards(2);
-            if (sellCards == null || sellCards.Count == 0) return false;
-            int targetId = weakest.GetEntity().GetEntityId();
-            foreach (Card areaCard in sellCards)
-            {
-                if (TrySellCard(gameState, options, areaCard, targetId))
-                {
-                    _ruleSellCount++;
+                if (TrySellCard(gameState, options, card))
                     return true;
-                }
             }
             return false;
         }
 
         /// <summary>
-        /// 尝试卖出指定卡牌。preferTargetId 指定要卖的随从，找不到时退回身材最小的。
+        /// 尝试卖出指定卡牌（卖身材最小的，原版逻辑）
         /// </summary>
         /// <param name="gameState"></param>
         /// <param name="options"></param>
         /// <param name="card"></param>
         /// <returns></returns>
-        private static bool TrySellCard(GameState gameState, List<Network.Options.Option> options, Card card, int preferTargetId = 0)
+        private static bool TrySellCard(GameState gameState, List<Network.Options.Option> options, Card card)
         {
             int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, card);
             if (optionIndex < 0) return false;
 
-            // 卖怪卖指定目标（最弱可卖随从）；只有调用方没指定（SellAllCard 摆烂）时才退回“身材最小”
+            // 卖怪卖身材最小的，必须有目标
             if (!GameInfoUtils.PlayOption(options[optionIndex], out int targetEntityId, out int subOptionId, cardsList =>
             {
-                var t = preferTargetId != 0 && cardsList != null
-                    ? cardsList.FirstOrDefault(c => c?.GetEntity()?.GetEntityId() == preferTargetId)
-                    : null;
-                if (t == null && preferTargetId == 0 && cardsList != null)
-                {
-                    t = cardsList.Where(c => c?.GetEntity() != null)
-                        .OrderBy(c => c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK())
-                        .FirstOrDefault();
-                }
-                return (t != null, t);
+                cardsList = [.. cardsList.OrderBy(c => c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK())];
+                var result = cardsList.FirstOrDefault();
+                return (result != null, result);
             }))
             {
-                return false;
-            }
-            // 指定了要卖的随从却没匹配上（典型：状态滞后仍在按旧场面挑，或 PlayOption 走 Subs 分支不调用回调）：
-            // 绝不能退而卖列表里“身材最小”的随从——那会绕过保护规则，把核心/亡语/复生/大身材一个个卖光
-            if (preferTargetId != 0 && targetEntityId != preferTargetId)
-            {
-                LogPrintUtils.Info(Utils.GetCallingMethod(),
-                    $"卖牌目标已不在可选列表（场面状态可能滞后），本次不卖 target={preferTargetId} got={targetEntityId}");
                 return false;
             }
 
@@ -637,9 +566,8 @@ namespace HsBgAI.Tools
                 if (saving && CardCost(ownHandCard) > 0) continue;
                 if (ownMinions.Count >= 7 && entity.IsMinion())
                 {
-                    // 满场不再自动卖随从凑位：交给规则链的 SellCardWhenFull 按“更强才换”节制处理
-                    LogPrintUtils.Info(Utils.GetCallingMethod(), $"场面已满，跳过随从【{entity.GetName()}】");
-                    continue;
+                    LogPrintUtils.Info(Utils.GetCallingMethod(), "场面满了，先卖一个随从");
+                    SellCardWhenFull();
                 }
 
                 int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, ownHandCard);

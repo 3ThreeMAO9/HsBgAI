@@ -33,7 +33,7 @@ namespace HsBgAI.Tools
             new Knob { Key = "triple_bonus", Default = 7.0, Min = 2.0, Max = 15.0, Desc = "已有2张、买下即三连的加分" },
             new Knob { Key = "pair_bonus", Default = 2.0, Min = 0.5, Max = 8.0, Desc = "已有1张、买下凑对子的加分" },
             new Knob { Key = "stat_weight", Default = 0.25, Min = 0.05, Max = 0.6, Desc = "随从身材(攻+血)每点的评分权重" },
-            new Knob { Key = "sell_margin", Default = 0.5, Min = 0.0, Max = 3.0, Desc = "满场换牌门槛：手牌评分需比最弱可卖随从高出多少才卖" },
+            new Knob { Key = "sell_margin", Default = 0.5, Min = 0.0, Max = 3.0, Desc = "满场换牌门槛（卖出已改回原版，规则侧不使用，保留兼容）" },
             new Knob { Key = "refresh_max", Default = 2, Min = 0, Max = 5, IsInt = true, Desc = "每回合最多刷新商店次数" },
             new Knob { Key = "refresh_reserve", Default = 2, Min = 0, Max = 4, IsInt = true, Desc = "刷新后至少保留的铸币（刷新条件：钱-刷新费>=该值）" },
             new Knob { Key = "save_for_upgrade", Default = 1, Min = 0, Max = 1, IsInt = true, Desc = "1=该升本但钱不够时攒钱不买牌；0=不攒钱" },
