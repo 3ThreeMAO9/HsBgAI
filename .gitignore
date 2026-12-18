@@ -417,3 +417,9 @@ FodyWeavers.xsd
 *.msm
 *.msp
 /.claude
+
+# Local toolchain / build artifacts / helper outputs
+_dotnet/
+_bootstrap/
+output/
+.workbuddy/

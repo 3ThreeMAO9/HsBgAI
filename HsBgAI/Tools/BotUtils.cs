@@ -193,6 +193,25 @@ namespace HsBgAI.Tools
         {
             if (!TryGetOptions(out var gameState, out var options)) return false;
             if (GameInfoUtils.UpgradeButtonCard == null) return false;
+
+            // ===== 机械星元机封顶：核心卡最高5星，6本没有这套需要的牌 =====
+            // 只在命中 mech_automaton 时生效；原版局/其他阵容照常升6本。
+            if (CompStrategyHelper.IsActive(gameState) &&
+                string.Equals(CompStrategyHelper.ActiveCompId, "mech_automaton", StringComparison.Ordinal))
+            {
+                int cap = PluginConfig.mechTavernCap != null ? PluginConfig.mechTavernCap.Value : 5;
+                if (GameInfoUtils.OwnTavernTier >= cap)
+                {
+                    if (HsBgAI.upgradePrintTurn1 != GameInfoUtils.BattleTurnCounter)
+                    {
+                        HsBgAI.upgradePrintTurn1 = GameInfoUtils.BattleTurnCounter;
+                        LogPrintUtils.Info(Utils.GetCallingMethod(),
+                            $"当前第{GameInfoUtils.BattleTurnCounter}回合，机械星元机已到{GameInfoUtils.OwnTavernTier}本封顶，不再升级（核心最高5星）");
+                    }
+                    return false;
+                }
+            }
+
             bool canUpgrade = FirestoneClient.Instance.DetermineUpgradeRound(GameInfoUtils.BattleTurnCounter, GameInfoUtils.OwnTavernTier);
             if (!canUpgrade)
             {
@@ -227,6 +246,47 @@ namespace HsBgAI.Tools
             List<Card> buyCards = GameInfoUtils.GetBuyOrSellCards(1);
             if (buyCards == null || buyCards.Count == 0)
                 return false;
+
+            // ===== 独立改造项目：阵容优先策略（机械 > 龙 > 原版）=====
+            // 未命中阵容 / 开关关闭时不排序，保持原版"买第一个能买的"逻辑
+            if (CompStrategyHelper.IsActive(gameState))
+            {
+                // ===== 反空转：买过又卖掉的卡，N 回合内不再买（场上/手牌还有同卡时不受限，凑三连不受影响）=====
+                int before = buyCards.Count;
+                buyCards = buyCards
+                    .Where(c =>
+                    {
+                        var ce = c.GetEntity();
+                        return ce == null || !CompStrategyHelper.IsChurnCard(ce.GetCardId());
+                    })
+                    .ToList();
+                if (buyCards.Count < before)
+                    LogPrintUtils.Info(Utils.GetCallingMethod(),
+                        $"反空转：跳过 {before - buyCards.Count} 张刚买过又卖掉的卡");
+
+                if (buyCards.Count == 0)
+                    return false;
+
+                var fc = FirestoneClient.Instance;
+                buyCards = buyCards
+                    .OrderByDescending(card =>
+                    {
+                        var e = card.GetEntity();
+                        if (e == null) return 0.0;
+                        double bonus = CompStrategyHelper.GetBonus(e.GetCardId());
+                        // 结合 Firestone 平均名次：名次越小越好，转换为打分（越大越好）
+                        double statScore = 0.0;
+                        if (fc.cardStatsData != null && fc.cardStatsData.cardStats != null)
+                        {
+                            var stat = fc.cardStatsData.cardStats.FirstOrDefault(s => s.cardId == e.GetCardId());
+                            if (stat != null && stat.averagePlacement.HasValue)
+                                statScore = 6.0 - stat.averagePlacement.Value;
+                        }
+                        return bonus + statScore;
+                    })
+                    .ToList();
+            }
+
             foreach (Card card in buyCards)
             {
                 int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, card);
@@ -244,6 +304,10 @@ namespace HsBgAI.Tools
                 var targetEntity = gameState.GetEntity(targetEntityId);
                 LogPrintUtils.Info(Utils.GetCallingMethod(), $"购买卡牌【{targetEntity.GetName()}】");
                 SubmitOption(gameState, optionIndex, targetEntityId, subOptionId);
+                // 执行质量埋点：记录买到的是不是本局阵容核心卡
+                CompStrategyHelper.RecordBuy(targetEntity != null ? targetEntity.GetCardId() : null);
+                // 反空转：记下这局买入的实体与回合，供卖出侧"刚买的不卖"判断
+                CompStrategyHelper.NotePurchase(targetEntityId, targetEntity != null ? targetEntity.GetCardId() : null);
                 return true;
             }
             return false;
@@ -264,9 +328,18 @@ namespace HsBgAI.Tools
             if (ownMinions.Count < 7 || !ownHands.Any(x => x.GetEntity().IsMinion()))
                 return false;
 
+            // ===== 独立改造项目：核心卡卖出保护 =====
+            // 场面满时优先卖不契合阵容的随从，避免把刚买到的核心卡卖掉。
+            // 若 7 个随从全是阵容卡，则保护失效、仍按身材卖最弱的，保证不会卡死。
+            bool protect = CompStrategyHelper.IsActive(gameState) && CompStrategyHelper.Enabled;
+
+            if (protect)
+                LogPrintUtils.Info(Utils.GetCallingMethod(),
+                    $"场面满，按保护优先级选卖（锚点卡【{CompStrategyHelper.AnchorCardsText()}】优先保留）");
+
             foreach (Card card in sellCards)
             {
-                if (TrySellCard(gameState, options, card))
+                if (TrySellCard(gameState, options, card, protect))
                     return true;
             }
             return false;
@@ -281,13 +354,49 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         private static bool TrySellCard(GameState gameState, List<Network.Options.Option> options, Card card)
         {
+            return TrySellCard(gameState, options, card, false);
+        }
+
+        /// <summary>
+        /// 尝试卖出指定卡牌（卖身材最小的）
+        /// </summary>
+        /// <param name="gameState"></param>
+        /// <param name="options"></param>
+        /// <param name="card"></param>
+        /// <param name="protectCompCards">true 时跳过本局目标阵容的核心/补充卡</param>
+        /// <returns></returns>
+        private static bool TrySellCard(GameState gameState, List<Network.Options.Option> options, Card card, bool protectCompCards)
+        {
             int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, card);
             if (optionIndex < 0) return false;
 
             // 卖怪卖身材最小的，必须有目标
             if (!GameInfoUtils.PlayOption(options[optionIndex], out int targetEntityId, out int subOptionId, cardsList =>
             {
-                cardsList = [.. cardsList.OrderBy(c => c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK())];
+                var candidates = cardsList;
+                if (protectCompCards)
+                {
+                    // 优先卖非阵容卡 → 再卖普通阵容件 → 最后才动锚点卡（祖先自动机等）
+                    // 同一优先级内：刚买入未满 N 回合的排后面（反空转），再按身材从小到大
+                    // 全是锚点卡时照常卖最弱的，不会卡死
+                    var ranked = cardsList
+                        .OrderBy(c =>
+                        {
+                            var ce = c.GetEntity();
+                            if (ce == null) return -1;
+                            int pr = CompStrategyHelper.GetSellPriority(ce.GetCardId());
+                            bool fresh = CompStrategyHelper.IsFreshPurchase(ce.GetEntityId());
+                            return pr * 2 + (fresh ? 1 : 0);
+                        })
+                        .ThenBy(c => (c.GetEntity() == null ? 0 : c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK()))
+                        .ToList();
+                    candidates = ranked;
+                }
+                else
+                {
+                    candidates = [.. cardsList.OrderBy(c => c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK())];
+                }
+                cardsList = candidates;
                 var result = cardsList.FirstOrDefault();
                 return (result != null, result);
             }))
@@ -297,8 +406,15 @@ namespace HsBgAI.Tools
 
             var targetEntity = gameState.GetEntity(targetEntityId);
             LogPrintUtils.Info(Utils.GetCallingMethod(), $"卖出卡牌【{targetEntity.GetName()}】");
+            if (protectCompCards && CompStrategyHelper.IsFreshPurchase(targetEntityId))
+                LogPrintUtils.Info(Utils.GetCallingMethod(), "（这张是本回合刚买入的，场上已无更合适的对象）");
             LogPrintUtils.Info(Utils.GetCallingMethod(), $"剩余铸币：{GameInfoUtils.OwnMana}");
             SubmitOption(gameState, optionIndex, targetEntityId, subOptionId);
+            // 执行质量埋点：只统计"满场腾位置"造成的卖出，摆烂清场不计
+            if (protectCompCards)
+                CompStrategyHelper.RecordSell(targetEntity != null ? targetEntity.GetCardId() : null);
+            // 反空转：所有卖出都记（含摆烂清场），供买入侧判断"这张是不是刚卖掉的"
+            CompStrategyHelper.NoteSell(targetEntity != null ? targetEntity.GetCardId() : null);
             return true;
         }
 
@@ -314,6 +430,12 @@ namespace HsBgAI.Tools
             var ownMinions = GameInfoUtils.OwnMinions;
             if (ownMinions == null || GameInfoUtils.EnemyMinions == null)
                 return false;
+
+            // 站位校验用：打印当前场面从左到右的顺序，配合"使用卡牌...站位【最左】"即可确认落位
+            if (CompStrategyHelper.IsActive(gameState) && PluginConfig.enableCompPosition.Value && ownMinions.Count > 0)
+                LogPrintUtils.Info(Utils.GetCallingMethod(),
+                    $"当前场面顺序：{string.Join(" | ", ownMinions.Select(c => c.GetEntity()?.GetName() ?? "?"))}");
+
             foreach (Card ownHandCard in ownHands.Where(c => c != null))
             {
                 var entity = ownHandCard.GetEntity();
@@ -340,10 +462,17 @@ namespace HsBgAI.Tools
                 {
                     continue;
                 }
+                // ===== 独立改造项目：阵容站位 =====
+                // 亡语引擎/圣盾件插最左（先死先触发、先挨刀），倍率件走默认最右（最后被打）
+                int position = 0;
+                if (entity.IsMinion() && CompStrategyHelper.IsActive(gameState))
+                    position = CompStrategyHelper.GetPlayPosition(entity.GetCardId());
+
                 var targetEntity = gameState.GetEntity(targetEntityId);
                 var targetInfo = targetEntity != null ? $" 目标【{targetEntity.GetName()}】" : "";
-                LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用卡牌【{entity.GetName()}】{targetInfo}");
-                SubmitOption(gameState, optionIndex, targetEntityId, subOptionId);
+                var posInfo = position != 0 ? $" 站位【{CompStrategyHelper.DescribePosition(position)}】" : "";
+                LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用卡牌【{entity.GetName()}】{targetInfo}{posInfo}");
+                SubmitOption(gameState, optionIndex, targetEntityId, subOptionId, position);
                 return true;
             }
             return false;

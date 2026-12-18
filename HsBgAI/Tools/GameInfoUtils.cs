@@ -215,6 +215,10 @@ namespace HsBgAI.Tools
                     case TAG_RACE.NAGA:
                         racesCN.Add("娜迦");
                         break;
+                    // 第11个种族：36.6.1（2026-09-23）上线，替换掉娜迦
+                    case TAG_RACE.ABERRATION:
+                        racesCN.Add("畸变怪");
+                        break;
                     default:
                         racesCN.Add("未知战旗种族");
                         break;

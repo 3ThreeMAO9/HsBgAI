@@ -30,8 +30,11 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Firestone 数据模型共享类库 -->
-    <ProjectReference Include="..\..\HsFirestone.Models\HsFirestone.Models.csproj" />
+    <!-- 独立改造项目：直接引用现成的 Firestone 数据模型 DLL（工作副本，不动原仓库） -->
+    <Reference Include="HsFirestone.Models">
+      <HintPath>LibHearthstone\HsFirestone.Models.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
   </ItemGroup>
 
   <ItemGroup>

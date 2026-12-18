@@ -60,6 +60,10 @@ namespace HsBgAI.Patchers
                     {
                         int place = GameState.Get()?.GetFriendlySidePlayer()?.GetHero()?.GetRealTimePlayerLeaderboardPlace() ?? 0;
                         string gameRank = place >= 1 && place <= 8 ? $"第{place}名" : "未知";
+
+                        // 独立改造项目：结算时留档本局目标阵容（写独立 comp_history.csv，不影响原统计）
+                        CompStrategyHelper.WriteGameHistory(place);
+
                         string gameType = GameMgr.Get().GetGameType().ToString();
                         string finalResult = BaconLobbyMgr.Get()?.GetBattlegroundsActiveGameModeRating().ToString();
                         string gameStr = $"EndGameScreen={HsBgAI.GameUid}|{DateTime.Now:yyyy-MM-dd HH:mm:ss},{gameRank},{finalResult},{gameType}";
