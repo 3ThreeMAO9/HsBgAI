@@ -24,6 +24,9 @@ namespace HsBgAI.Tools
         private static int _ruleSellCount;      // 仅统计/日志用，不限制次数
         private static int _ruleRefreshCount;
         private static string _saveLogKey = "";
+        /// <summary>本回合刚从手牌打出的随从 entityId：不得再被满场换牌当成“最弱可卖”卖掉，
+        /// 否则会 play→sell→play 循环（回9 连打带卖 3 张、白丢一只 16/18 旱地元素）</summary>
+        private static readonly HashSet<int> _rulePlayedThisTurn = new HashSet<int>();
 
         /// <summary>每回合重置卖牌/刷新计数（以 对局GameUid + 战旗回合数 为键）；同时检查规则参数文件是否被复盘更新</summary>
         private static void SyncRuleTurnState()
@@ -37,6 +40,7 @@ namespace HsBgAI.Tools
                 _ruleTurnKey = key;
                 _ruleSellCount = 0;
                 _ruleRefreshCount = 0;
+                _rulePlayedThisTurn.Clear();
             }
         }
 
@@ -403,7 +407,7 @@ namespace HsBgAI.Tools
             var targetEntity = gameState.GetEntity(targetEntityId);
             var targetInfo = targetEntity != null ? $" 目标【{targetEntity.GetName()}】" : "";
             LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用卡牌【{entity.GetName()}】{targetInfo}{(entity.IsMinion() ? $" 站位={pos}" : "")}（LLM 选择）");
-            LastRuleInfo = targetEntity?.GetName() ?? "";
+            if (entity.IsMinion()) _rulePlayedThisTurn.Add(entity.GetEntityId());
             SubmitOption(gameState, optionIndex, targetEntityId, subOptionId, pos);
             return true;
         }
@@ -485,7 +489,9 @@ namespace HsBgAI.Tools
         /// 满场面卖随从（不限制每回合次数）：
         ///  - 攒钱升本期间不卖；
         ///  - 场面必须已满 7 只，且手上有买得起、能打出的随从；
-        ///  - 卖场上身材最弱的随从，不做核心/对子/关键字/刚打出保护，也不做评分门槛（按真实打牌习惯放宽）。
+        ///  - 只卖场上最弱且不受保护的随从（核心/对子/嘲讽/亡语/复生不卖）；
+        ///  - 手牌最强的随从必须明显强于最弱可卖随从才卖，避免无意义换牌。
+        /// 防乱卖靠“更强才换 + 保护门禁”，不再用次数硬上限。
         /// </summary>
         public static bool SellCardWhenFull()
         {
@@ -497,28 +503,52 @@ namespace HsBgAI.Tools
             if (ownMinions == null || ownHands == null) return false;
             if (ownMinions.Count < 7) return false;
 
+            var ctx = RuleHeuristics.BuildCompContext(ownMinions, ownHands);
             int mana = GameInfoUtils.OwnMana;
-            bool hasPlayableMinion = false;
+            Card bestHand = null;
+            double bestScore = double.MinValue;
             foreach (var h in ownHands)
             {
                 var he = h?.GetEntity();
                 if (he == null || !he.IsMinion()) continue;
                 if (CardCost(h) > mana) continue;
                 if (GameInfoUtils.GetOptionIndexFromCard(options, h) < 0) continue;
-                hasPlayableMinion = true;
-                break;
+                double s = RuleHeuristics.CardScore(he, ctx);
+                if (s > bestScore) { bestScore = s; bestHand = h; }
             }
-            if (!hasPlayableMinion) return false;
-            return TrySellWeakestFor(gameState, options);
+            if (bestHand == null) return false;
+            return TrySellWeakestFor(gameState, options, bestHand, ctx);
         }
 
-        /// <summary>为手牌腾格：卖掉场上最弱的随从（无保护、无评分门槛）</summary>
-        private static bool TrySellWeakestFor(GameState gameState, List<Network.Options.Option> options)
+        /// <summary>为手牌 handCard 腾格：卖掉场上最弱的可卖随从（需明显弱于手牌；不限每回合次数）</summary>
+        private static bool TrySellWeakestFor(GameState gameState, List<Network.Options.Option> options, Card handCard, RuleHeuristics.CompContext ctx)
         {
             var boardAll = GameInfoUtils.OwnMinions;
             if (boardAll == null || boardAll.Count < 7) return false;
-            var weakest = RuleHeuristics.PickWeakestSellable(boardAll, null);
-            if (weakest?.GetEntity() == null) return false;
+            // 本回合刚从手牌打出的随从不能被当成“最弱可卖”：满场时打一张→下一轮立刻卖→再打下一张，
+            // 会形成 play→sell 循环（2026-12-18 BB5C3C2E 回9：发射机/催眠/蛛魔 打完即卖，还赔上一只 16/18 旱地元素）
+            var board = boardAll.Where(c => c?.GetEntity() != null && !_rulePlayedThisTurn.Contains(c.GetEntity().GetEntityId())).ToList();
+            var weakest = RuleHeuristics.PickWeakestSellable(board, ctx);
+            if (weakest?.GetEntity() == null)
+            {
+                if (board.Count < boardAll.Count)
+                {
+                    LogPrintUtils.Info(Utils.GetCallingMethod(),
+                        $"场面已满，但可卖候选全是本回合刚打出的随从（{_rulePlayedThisTurn.Count} 张受保护），不卖");
+                }
+                return false;
+            }
+
+            var handEntity = handCard?.GetEntity();
+            if (handEntity == null) return false;
+            double handScore = RuleHeuristics.CardScore(handEntity, ctx);
+            double boardScore = RuleHeuristics.CardScore(weakest.GetEntity(), ctx);
+            if (handScore <= boardScore + RuleTuning.SellMargin)
+            {
+                LogPrintUtils.Info(Utils.GetCallingMethod(),
+                    $"场面已满，但手牌【{handEntity.GetName()}】({handScore:F1}) 不比最弱可卖【{weakest.GetEntity().GetName()}】({boardScore:F1}) 强，不卖");
+                return false;
+            }
 
             List<Card> sellCards = GameInfoUtils.GetBuyOrSellCards(2);
             if (sellCards == null || sellCards.Count == 0) return false;
@@ -607,7 +637,7 @@ namespace HsBgAI.Tools
                 if (saving && CardCost(ownHandCard) > 0) continue;
                 if (ownMinions.Count >= 7 && entity.IsMinion())
                 {
-                    // 满场由规则链的 SellCardWhenFull 直接卖最弱随从腾位，这里跳过避免重复动作
+                    // 满场不再自动卖随从凑位：交给规则链的 SellCardWhenFull 按“更强才换”节制处理
                     LogPrintUtils.Info(Utils.GetCallingMethod(), $"场面已满，跳过随从【{entity.GetName()}】");
                     continue;
                 }
@@ -632,6 +662,7 @@ namespace HsBgAI.Tools
                 string targetInfo = targetEntity != null ? $" 目标【{targetEntity.GetName()}】" : "";
                 LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用卡牌【{entity.GetName()}】{targetInfo}{(entity.IsMinion() ? $" 站位={pos}" : "")}");
                 LastRuleInfo = (entity.GetName() ?? "") + (targetEntity != null ? "→" + targetEntity.GetName() : "");
+                if (entity.IsMinion()) _rulePlayedThisTurn.Add(entity.GetEntityId());
                 SubmitOption(gameState, optionIndex, targetEntityId, subOptionId, pos);
                 return true;
             }
