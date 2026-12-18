@@ -329,18 +329,10 @@ namespace HsBgAI.Tools
             return CardScore(e, ctx) >= RuleTuning.BuyThreshold;
         }
 
-        /// <summary>场上随从是否禁止卖出：阵容核心、对子/三连、嘲讽/亡语/复生</summary>
+        /// <summary>场上随从是否禁止卖出：已全部放宽，不做任何硬保护（核心/对子/关键字都可卖）</summary>
         public static bool IsProtectedSell(Entity e, CompContext ctx)
         {
-            if (e == null) return true;
-            string cid = "";
-            try { cid = e.GetCardId() ?? ""; } catch { }
-            if (ctx != null && cid.Length > 0)
-            {
-                if (ctx.Core.Contains(cid)) return true;
-                if (ctx.Counts.TryGetValue(cid, out int n) && n >= 2) return true;
-            }
-            return Has(e, GAME_TAG.TAUNT) || Has(e, GAME_TAG.DEATHRATTLE) || Has(e, GAME_TAG.REBORN);
+            return false;
         }
 
         /// <summary>场上最弱的可卖随从（排除受保护牌）；都受保护时返回 null</summary>
