@@ -68,6 +68,13 @@ namespace HsBgAI.Patchers
                         string finalResult = BaconLobbyMgr.Get()?.GetBattlegroundsActiveGameModeRating().ToString();
                         string gameStr = $"EndGameScreen={HsBgAI.GameUid}|{DateTime.Now:yyyy-MM-dd HH:mm:ss},{gameRank},{finalResult},{gameType}";
                         if (!HsBgAI.needConcede) LogPrintUtils.WriteMatchLog(gameStr);
+                        if (!HsBgAI.needConcede)
+                        {
+                            try { global::HsBgAI.Ai.Llm.LlmPolicy.OnGameOver(place); }
+                            catch (Exception llmEx) { LogPrintUtils.Exception("HsBgAI.Patchers.RewardXpPatcher.LlmReview".PadRight(40), llmEx); }
+                            try { global::HsBgAI.Ai.Llm.HumanRecorder.OnGameOver(place); }
+                            catch { }
+                        }
                     }
                 }
             }

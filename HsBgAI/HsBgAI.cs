@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Assets;
 using BepInEx;
 using BepInEx.Configuration;
@@ -101,6 +101,12 @@ namespace HsBgAI
                 return;
             }
             LogPrintUtils.Info($"{PluginInfo.PLUGIN_GUID}.Start".PadRight(40), $"插件 {PluginInfo.PLUGIN_NAME} 启动成功......");
+            // LLM 决策：读 BepInEx/config/llm_config.json；未配置则静默保持原有规则
+            try { global::HsBgAI.Ai.Llm.LlmPolicy.Initialize(); }
+            catch (Exception ex) { LogPrintUtils.Exception($"{PluginInfo.PLUGIN_GUID}.LlmInit".PadRight(40), ex); }
+            // 人工示范录制：手动打牌（未启动 AI）时自动记录玩家操作
+            try { global::HsBgAI.Ai.Llm.HumanRecorder.Initialize(); }
+            catch (Exception ex) { LogPrintUtils.Exception($"{PluginInfo.PLUGIN_GUID}.HumanRecorder".PadRight(40), ex); }
             // 每天 05:00 抓取官网刷新版本起止时间（PluginInfo.GAME_VERSION_*）
             GameVersionService.Instance.Start();
         }
@@ -172,6 +178,9 @@ namespace HsBgAI
             {
                 return;
             }
+            // 人工示范录制（节流轮询，仅未启动 AI 时记录）
+            try { global::HsBgAI.Ai.Llm.HumanRecorder.Tick(); }
+            catch { }
             if (!loginCompleted && GameInfoUtils.IsPlaying)
             {
                 loginCompleted = true;

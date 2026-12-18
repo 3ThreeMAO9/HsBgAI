@@ -16,6 +16,77 @@ namespace HsBgAI.Tools
 {
     public class BotUtils
     {
+        /// <summary>规则链最近一次成功动作的细节（卡牌名/目标/升本星级），供规则模式分析日志使用</summary>
+        public static string LastRuleInfo = "";
+
+        // ====================== 规则模式经济/卖牌/刷新状态 ======================
+        private static string _ruleTurnKey = "";
+        private static int _ruleSellCount;      // 仅统计/日志用，不限制次数
+        private static int _ruleRefreshCount;
+        private static string _saveLogKey = "";
+        /// <summary>本回合刚从手牌打出的随从 entityId：不得再被满场换牌当成“最弱可卖”卖掉，
+        /// 否则会 play→sell→play 循环（回9 连打带卖 3 张、白丢一只 16/18 旱地元素）</summary>
+        private static readonly HashSet<int> _rulePlayedThisTurn = new HashSet<int>();
+
+        /// <summary>每回合重置卖牌/刷新计数（以 对局GameUid + 战旗回合数 为键）；同时检查规则参数文件是否被复盘更新</summary>
+        private static void SyncRuleTurnState()
+        {
+            RuleTuning.RefreshIfChanged();
+            string key;
+            try { key = (HsBgAI.GameUid ?? "") + "|" + GameInfoUtils.BattleTurnCounter; }
+            catch { key = ""; }
+            if (key != _ruleTurnKey)
+            {
+                _ruleTurnKey = key;
+                _ruleSellCount = 0;
+                _ruleRefreshCount = 0;
+                _rulePlayedThisTurn.Clear();
+            }
+        }
+
+        private static int CardCost(Card card)
+        {
+            try
+            {
+                var e = card?.GetEntity();
+                if (e == null) return int.MaxValue;
+                int rt = e.GetRealTimeCost();
+                return rt > 0 ? rt : e.GetCost();
+            }
+            catch { return int.MaxValue; }
+        }
+
+        /// <summary>
+        /// 是否处于“攒钱升本”状态：火石回合表判定该升本、但当前铸币不够升本费用。
+        /// 此时本回合不再买牌/刷新/放技能，只打 0 费牌，攒够下回合直接升。
+        /// </summary>
+        public static bool IsSavingForUpgrade()
+        {
+            try
+            {
+                SyncRuleTurnState();
+                if (!RuleTuning.SaveForUpgrade) return false;
+                var up = GameInfoUtils.UpgradeButtonCard;
+                if (up?.GetEntity() == null) return false;
+                if (!FirestoneClient.Instance.DetermineUpgradeRound(GameInfoUtils.BattleTurnCounter, GameInfoUtils.OwnTavernTier))
+                    return false;
+                int cost = up.GetEntity().GetCost();
+                if (cost <= 0) cost = up.GetEntity().GetRealTimeCost();
+                if (cost <= 0) return false;
+                // 下回合最大铸币也够不着就不攒，避免永远不买牌
+                if (cost > GameInfoUtils.OwnMaxMana + 1) return false;
+                bool saving = GameInfoUtils.OwnMana < cost;
+                if (saving && _saveLogKey != _ruleTurnKey)
+                {
+                    _saveLogKey = _ruleTurnKey;
+                    LogPrintUtils.Info(Utils.GetCallingMethod(),
+                        $"攒钱升本：当前 {GameInfoUtils.OwnMana}/{cost} 币，本回合不买牌/不刷新/不放技能");
+                }
+                return saving;
+            }
+            catch { return false; }
+        }
+
         /// <summary>
         /// 判断当前是否投降
         /// </summary>
@@ -193,25 +264,6 @@ namespace HsBgAI.Tools
         {
             if (!TryGetOptions(out var gameState, out var options)) return false;
             if (GameInfoUtils.UpgradeButtonCard == null) return false;
-
-            // ===== 机械星元机封顶：核心卡最高5星，6本没有这套需要的牌 =====
-            // 只在命中 mech_automaton 时生效；原版局/其他阵容照常升6本。
-            if (CompStrategyHelper.IsActive(gameState) &&
-                string.Equals(CompStrategyHelper.ActiveCompId, "mech_automaton", StringComparison.Ordinal))
-            {
-                int cap = PluginConfig.mechTavernCap != null ? PluginConfig.mechTavernCap.Value : 5;
-                if (GameInfoUtils.OwnTavernTier >= cap)
-                {
-                    if (HsBgAI.upgradePrintTurn1 != GameInfoUtils.BattleTurnCounter)
-                    {
-                        HsBgAI.upgradePrintTurn1 = GameInfoUtils.BattleTurnCounter;
-                        LogPrintUtils.Info(Utils.GetCallingMethod(),
-                            $"当前第{GameInfoUtils.BattleTurnCounter}回合，机械星元机已到{GameInfoUtils.OwnTavernTier}本封顶，不再升级（核心最高5星）");
-                    }
-                    return false;
-                }
-            }
-
             bool canUpgrade = FirestoneClient.Instance.DetermineUpgradeRound(GameInfoUtils.BattleTurnCounter, GameInfoUtils.OwnTavernTier);
             if (!canUpgrade)
             {
@@ -232,6 +284,7 @@ namespace HsBgAI.Tools
             int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, GameInfoUtils.UpgradeButtonCard);
             if (optionIndex == -1)
                 return false;
+            LastRuleInfo = $"升{GameInfoUtils.OwnTavernTier + 1}星";
             SubmitOption(gameState, optionIndex);
             return true;
         }
@@ -243,178 +296,317 @@ namespace HsBgAI.Tools
         public static bool BuyCard()
         {
             if (!TryGetOptions(out var gameState, out var options)) return false;
+            SyncRuleTurnState();
+            if (IsSavingForUpgrade()) return false;
             List<Card> buyCards = GameInfoUtils.GetBuyOrSellCards(1);
             if (buyCards == null || buyCards.Count == 0)
                 return false;
 
-            // ===== 独立改造项目：阵容优先策略（机械 > 龙 > 原版）=====
-            // 未命中阵容 / 开关关闭时不排序，保持原版"买第一个能买的"逻辑
-            if (CompStrategyHelper.IsActive(gameState))
-            {
-                // ===== 反空转：买过又卖掉的卡，N 回合内不再买（场上/手牌还有同卡时不受限，凑三连不受影响）=====
-                int before = buyCards.Count;
-                buyCards = buyCards
-                    .Where(c =>
-                    {
-                        var ce = c.GetEntity();
-                        return ce == null || !CompStrategyHelper.IsChurnCard(ce.GetCardId());
-                    })
-                    .ToList();
-                if (buyCards.Count < before)
-                    LogPrintUtils.Info(Utils.GetCallingMethod(),
-                        $"反空转：跳过 {before - buyCards.Count} 张刚买过又卖掉的卡");
-
-                if (buyCards.Count == 0)
-                    return false;
-
-                var fc = FirestoneClient.Instance;
-                buyCards = buyCards
-                    .OrderByDescending(card =>
-                    {
-                        var e = card.GetEntity();
-                        if (e == null) return 0.0;
-                        double bonus = CompStrategyHelper.GetBonus(e.GetCardId());
-                        // 结合 Firestone 平均名次：名次越小越好，转换为打分（越大越好）
-                        double statScore = 0.0;
-                        if (fc.cardStatsData != null && fc.cardStatsData.cardStats != null)
-                        {
-                            var stat = fc.cardStatsData.cardStats.FirstOrDefault(s => s.cardId == e.GetCardId());
-                            if (stat != null && stat.averagePlacement.HasValue)
-                                statScore = 6.0 - stat.averagePlacement.Value;
-                        }
-                        return bonus + statScore;
-                    })
-                    .ToList();
-            }
-
+            // 买牌按评分挑，而不是从左到右买第一张：
+            // 能成三连/对子的牌、当前热门阵容核心优先，其次火石平均名次/身材；杂牌低于阈值不买，钱留给刷新/技能/升本
+            var ctx = RuleHeuristics.BuildCompContext(GameInfoUtils.OwnMinions, GameInfoUtils.OwnHands);
+            int mana = GameInfoUtils.OwnMana;
+            Card chosen = null;
+            double bestScore = double.MinValue;
             foreach (Card card in buyCards)
             {
-                int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, card);
-                if (optionIndex < 0)
-                    continue;
-                int subOptionId = -1;
-                if (!GameInfoUtils.PlayOption(options[optionIndex], out int targetEntityId, out subOptionId, cardsList =>
-                {
-                    var result_card = cardsList.FirstOrDefault();
-                    return (result_card != null, result_card);
-                }))
-                {
-                    continue;
-                }
-                var targetEntity = gameState.GetEntity(targetEntityId);
-                LogPrintUtils.Info(Utils.GetCallingMethod(), $"购买卡牌【{targetEntity.GetName()}】");
-                SubmitOption(gameState, optionIndex, targetEntityId, subOptionId);
-                // 执行质量埋点：记录买到的是不是本局阵容核心卡
-                CompStrategyHelper.RecordBuy(targetEntity != null ? targetEntity.GetCardId() : null);
-                // 反空转：记下这局买入的实体与回合，供卖出侧"刚买的不卖"判断
-                CompStrategyHelper.NotePurchase(targetEntityId, targetEntity != null ? targetEntity.GetCardId() : null);
-                return true;
+                var e = card?.GetEntity();
+                if (e == null) continue;
+                int c = CardCost(card);
+                // 酒馆战棋里买入的随从/酒馆法术从手牌打出不再花铸币（日志已证实 0 币仍能打出），
+                // 之前“预留同额打出费”会让 4 币时买不了 3 费牌、金币白留到回合结束，这里只判买不买得起
+                if (c > mana) continue;
+                if (GameInfoUtils.GetOptionIndexFromCard(options, card) < 0) continue;
+                if (!RuleHeuristics.IsWorthBuying(e, ctx)) continue;
+                double s = RuleHeuristics.CardScore(e, ctx);
+                if (s > bestScore) { bestScore = s; chosen = card; }
             }
+            if (chosen == null) return false;
+
+            int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, chosen);
+            if (optionIndex < 0) return false;
+            int subOptionId = -1;
+            if (!GameInfoUtils.PlayOption(options[optionIndex], out int targetEntityId, out subOptionId, cardsList =>
+            {
+                var result_card = RuleHeuristics.PickTarget(chosen, cardsList);
+                return (result_card != null, result_card);
+            }))
+            {
+                return false;
+            }
+            var targetEntity = gameState.GetEntity(targetEntityId);
+            LogPrintUtils.Info(Utils.GetCallingMethod(), $"购买卡牌【{targetEntity.GetName()}】（评分{bestScore:F1}）");
+            LastRuleInfo = targetEntity.GetName() ?? "";
+            SubmitOption(gameState, optionIndex, targetEntityId, subOptionId);
+            return true;
+        }
+
+        /// <summary>
+        /// 购买指定的卡牌（LLM 选中后调用）
+        /// </summary>
+        public static bool BuyChosenCard(Card card)
+        {
+            if (card?.GetEntity() == null) return false;
+            if (!TryGetOptions(out var gameState, out var options)) return false;
+            int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, card);
+            if (optionIndex < 0) return false;
+            int subOptionId = -1;
+            if (!GameInfoUtils.PlayOption(options[optionIndex], out int targetEntityId, out subOptionId, cardsList =>
+            {
+                var result_card = RuleHeuristics.PickTarget(card, cardsList);
+                bool noTargetNeeded = cardsList == null || cardsList.Count == 0;
+                return (result_card != null || noTargetNeeded, result_card);
+            }))
+            {
+                return false;
+            }
+            var targetEntity = gameState.GetEntity(targetEntityId);
+            string name = targetEntity?.GetName() ?? card.GetEntity().GetName();
+            LogPrintUtils.Info(Utils.GetCallingMethod(), $"购买卡牌【{name}】（LLM 选择）");
+            SubmitOption(gameState, optionIndex, targetEntityId, subOptionId);
+            return true;
+        }
+
+        /// <summary>
+        /// 打出指定的手牌（LLM 选中后调用）
+        /// </summary>
+        public static bool PlayChosenCard(Card card)
+        {
+            if (card?.GetEntity() == null) return false;
+            if (!TryGetOptions(out var gameState, out var options)) return false;
+            SyncRuleTurnState();
+            var entity = card.GetEntity();
+            var ownMinions = GameInfoUtils.OwnMinions;
+            if (ownMinions != null && ownMinions.Count >= 7 && entity.IsMinion())
+            {
+                // 满场时不再帮 LLM 自动卖随从凑位：直接拒绝，回退规则层（避免模型顺手拆核心/场面）
+                LogPrintUtils.Info(Utils.GetCallingMethod(), "场面已满，无法打出随从（LLM 选择被拒绝）");
+                return false;
+            }
+            int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, card);
+            if (optionIndex < 0)
+            {
+                LogPrintUtils.Warning(Utils.GetCallingMethod(),
+                    $"打出失败：找不到选项 卡={entity.GetName()}({entity.GetCardId()}) 选项数={options.Count}");
+                return false;
+            }
+            var opt = options[optionIndex];
+            if (!GameInfoUtils.PlayOption(opt, out int targetEntityId, out int subOptionId, cards =>
+            {
+                var result = RuleHeuristics.PickTarget(card, cards);
+                bool noTargetNeeded = cards == null || cards.Count == 0;
+                return (result != null || noTargetNeeded, result);
+            }))
+            {
+                LogPrintUtils.Warning(Utils.GetCallingMethod(),
+                    $"打出失败：PlayOption 失败 卡={entity.GetName()}({entity.GetCardId()}) PlayError={opt.Main.PlayErrorInfo.PlayError} " +
+                    $"目标数={opt.Main.Targets?.Count ?? 0} 子选项数={opt.Subs?.Count ?? 0} 费用={entity.GetCost()} 铸币={GameInfoUtils.OwnMana}");
+                return false;
+            }
+            int pos = entity.IsMinion() ? RuleHeuristics.ChooseInsertPosition(card, ownMinions) : 0;
+            var targetEntity = gameState.GetEntity(targetEntityId);
+            var targetInfo = targetEntity != null ? $" 目标【{targetEntity.GetName()}】" : "";
+            LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用卡牌【{entity.GetName()}】{targetInfo}{(entity.IsMinion() ? $" 站位={pos}" : "")}（LLM 选择）");
+            if (entity.IsMinion()) _rulePlayedThisTurn.Add(entity.GetEntityId());
+            SubmitOption(gameState, optionIndex, targetEntityId, subOptionId, pos);
+            return true;
+        }
+
+        /// <summary>
+        /// 卖出指定的随从（LLM 选中后调用）：目标选中所选卡本身，而不是规则里的"身材最小"
+        /// </summary>
+        public static bool SellChosenCard(Card card)
+        {
+            if (card?.GetEntity() == null) return false;
+            if (!TryGetOptions(out var gameState, out var options)) return false;
+            var entity = card.GetEntity();
+            int cardEntityId = entity.GetEntityId();
+
+            // 真正的卖牌入口是卖牌区（ZoneMoveMinionHoverTarget，slot=2）的选项，再在目标列表中选要卖的随从，
+            // 与规则层 TrySellCard 同一路径；之前直接用场上随从自己的选项"无目标直接提交"是空操作（假成功）。
+            var sellArea = GameInfoUtils.GetBuyOrSellCards(2);
+            var diag = new StringBuilder();
+            if (sellArea != null && sellArea.Count > 0)
+            {
+                foreach (var areaCard in sellArea)
+                {
+                    if (areaCard?.GetEntity() == null) continue;
+                    int idx = GameInfoUtils.GetOptionIndexFromCard(options, areaCard);
+                    if (idx < 0)
+                    {
+                        diag.Append("[无选项]");
+                        continue;
+                    }
+                    var opt = options[idx];
+                    var err = opt.Main.PlayErrorInfo.PlayError;
+                    if (err != PlayErrors.ErrorType.NONE)
+                    {
+                        diag.Append($"[PlayError={err}]");
+                        continue;
+                    }
+                    if (GameInfoUtils.PlayOption(opt, out int targetId, out int subId, cardsList =>
+                    {
+                        var t = cardsList?.FirstOrDefault(c => c?.GetEntity() != null && c.GetEntity().GetEntityId() == cardEntityId);
+                        return (t != null, t);
+                    }))
+                    {
+                        var targetEntity = gameState.GetEntity(targetId);
+                        LogPrintUtils.Info(Utils.GetCallingMethod(), $"卖出卡牌【{targetEntity?.GetName() ?? entity.GetName()}】（LLM 选择）");
+                        SubmitOption(gameState, idx, targetId, subId);
+                        return true;
+                    }
+                    diag.Append($"[无该目标 目标数={opt.Main.Targets?.Count ?? 0} 子={opt.Subs?.Count ?? 0}]");
+                }
+            }
+            else
+            {
+                diag.Append("[卖牌区为空]");
+            }
+            LogPrintUtils.Warning(Utils.GetCallingMethod(),
+                $"卖出失败：卖牌区无法卖出所选卡 卡={entity.GetName()}({entity.GetCardId()}) 卖牌区数={sellArea?.Count ?? 0} {diag}");
             return false;
         }
 
         /// <summary>
-        /// 满场面卖随从
+        /// 刷新商店（LLM 选中后调用）：允许花光铸币，不保留规则里的"至少剩1币"限制
         /// </summary>
-        /// <returns></returns>
+        public static bool RefreshChosen()
+        {
+            if (!TryGetOptions(out var gameState, out var options)) return false;
+            if (GameInfoUtils.RefreshButtonCard == null) return false;
+            var entity = GameInfoUtils.RefreshButtonCard.GetEntity();
+            int cost = entity.GetRealTimeCost();
+            if (cost <= 0) cost = entity.GetCost();
+            if (GameInfoUtils.OwnMana < cost) return false;
+            int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, GameInfoUtils.RefreshButtonCard);
+            if (optionIndex < 0) return false;
+            LogPrintUtils.Info(Utils.GetCallingMethod(), $"刷新商店...（LLM 选择，{cost}费）");
+            SubmitOption(gameState, optionIndex);
+            return true;
+        }
+
+        /// <summary>
+        /// 满场面卖随从（不限制每回合次数）：
+        ///  - 攒钱升本期间不卖；
+        ///  - 场面必须已满 7 只，且手上有买得起、能打出的随从；
+        ///  - 只卖场上最弱且不受保护的随从（核心/对子/嘲讽/亡语/复生不卖）；
+        ///  - 手牌最强的随从必须明显强于最弱可卖随从才卖，避免无意义换牌。
+        /// 防乱卖靠“更强才换 + 保护门禁”，不再用次数硬上限。
+        /// </summary>
         public static bool SellCardWhenFull()
         {
             if (!TryGetOptions(out var gameState, out var options)) return false;
-            List<Card> sellCards = GameInfoUtils.GetBuyOrSellCards(2);
-            if (sellCards == null) return false;
+            SyncRuleTurnState();
+            if (IsSavingForUpgrade()) return false;
             List<Card> ownMinions = GameInfoUtils.OwnMinions;
             List<Card> ownHands = GameInfoUtils.OwnHands;
             if (ownMinions == null || ownHands == null) return false;
-            if (ownMinions.Count < 7 || !ownHands.Any(x => x.GetEntity().IsMinion()))
-                return false;
+            if (ownMinions.Count < 7) return false;
 
-            // ===== 独立改造项目：核心卡卖出保护 =====
-            // 场面满时优先卖不契合阵容的随从，避免把刚买到的核心卡卖掉。
-            // 若 7 个随从全是阵容卡，则保护失效、仍按身材卖最弱的，保证不会卡死。
-            bool protect = CompStrategyHelper.IsActive(gameState) && CompStrategyHelper.Enabled;
-
-            if (protect)
-                LogPrintUtils.Info(Utils.GetCallingMethod(),
-                    $"场面满，按保护优先级选卖（锚点卡【{CompStrategyHelper.AnchorCardsText()}】优先保留）");
-
-            foreach (Card card in sellCards)
+            var ctx = RuleHeuristics.BuildCompContext(ownMinions, ownHands);
+            int mana = GameInfoUtils.OwnMana;
+            Card bestHand = null;
+            double bestScore = double.MinValue;
+            foreach (var h in ownHands)
             {
-                if (TrySellCard(gameState, options, card, protect))
+                var he = h?.GetEntity();
+                if (he == null || !he.IsMinion()) continue;
+                if (CardCost(h) > mana) continue;
+                if (GameInfoUtils.GetOptionIndexFromCard(options, h) < 0) continue;
+                double s = RuleHeuristics.CardScore(he, ctx);
+                if (s > bestScore) { bestScore = s; bestHand = h; }
+            }
+            if (bestHand == null) return false;
+            return TrySellWeakestFor(gameState, options, bestHand, ctx);
+        }
+
+        /// <summary>为手牌 handCard 腾格：卖掉场上最弱的可卖随从（需明显弱于手牌；不限每回合次数）</summary>
+        private static bool TrySellWeakestFor(GameState gameState, List<Network.Options.Option> options, Card handCard, RuleHeuristics.CompContext ctx)
+        {
+            var boardAll = GameInfoUtils.OwnMinions;
+            if (boardAll == null || boardAll.Count < 7) return false;
+            // 本回合刚从手牌打出的随从不能被当成“最弱可卖”：满场时打一张→下一轮立刻卖→再打下一张，
+            // 会形成 play→sell 循环（2026-12-18 BB5C3C2E 回9：发射机/催眠/蛛魔 打完即卖，还赔上一只 16/18 旱地元素）
+            var board = boardAll.Where(c => c?.GetEntity() != null && !_rulePlayedThisTurn.Contains(c.GetEntity().GetEntityId())).ToList();
+            var weakest = RuleHeuristics.PickWeakestSellable(board, ctx);
+            if (weakest?.GetEntity() == null)
+            {
+                if (board.Count < boardAll.Count)
+                {
+                    LogPrintUtils.Info(Utils.GetCallingMethod(),
+                        $"场面已满，但可卖候选全是本回合刚打出的随从（{_rulePlayedThisTurn.Count} 张受保护），不卖");
+                }
+                return false;
+            }
+
+            var handEntity = handCard?.GetEntity();
+            if (handEntity == null) return false;
+            double handScore = RuleHeuristics.CardScore(handEntity, ctx);
+            double boardScore = RuleHeuristics.CardScore(weakest.GetEntity(), ctx);
+            if (handScore <= boardScore + RuleTuning.SellMargin)
+            {
+                LogPrintUtils.Info(Utils.GetCallingMethod(),
+                    $"场面已满，但手牌【{handEntity.GetName()}】({handScore:F1}) 不比最弱可卖【{weakest.GetEntity().GetName()}】({boardScore:F1}) 强，不卖");
+                return false;
+            }
+
+            List<Card> sellCards = GameInfoUtils.GetBuyOrSellCards(2);
+            if (sellCards == null || sellCards.Count == 0) return false;
+            int targetId = weakest.GetEntity().GetEntityId();
+            foreach (Card areaCard in sellCards)
+            {
+                if (TrySellCard(gameState, options, areaCard, targetId))
+                {
+                    _ruleSellCount++;
                     return true;
+                }
             }
             return false;
         }
 
         /// <summary>
-        /// 尝试卖出指定卡牌（卖身材最小的）
+        /// 尝试卖出指定卡牌。preferTargetId 指定要卖的随从，找不到时退回身材最小的。
         /// </summary>
         /// <param name="gameState"></param>
         /// <param name="options"></param>
         /// <param name="card"></param>
         /// <returns></returns>
-        private static bool TrySellCard(GameState gameState, List<Network.Options.Option> options, Card card)
-        {
-            return TrySellCard(gameState, options, card, false);
-        }
-
-        /// <summary>
-        /// 尝试卖出指定卡牌（卖身材最小的）
-        /// </summary>
-        /// <param name="gameState"></param>
-        /// <param name="options"></param>
-        /// <param name="card"></param>
-        /// <param name="protectCompCards">true 时跳过本局目标阵容的核心/补充卡</param>
-        /// <returns></returns>
-        private static bool TrySellCard(GameState gameState, List<Network.Options.Option> options, Card card, bool protectCompCards)
+        private static bool TrySellCard(GameState gameState, List<Network.Options.Option> options, Card card, int preferTargetId = 0)
         {
             int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, card);
             if (optionIndex < 0) return false;
 
-            // 卖怪卖身材最小的，必须有目标
+            // 卖怪卖指定目标（最弱可卖随从）；只有调用方没指定（SellAllCard 摆烂）时才退回“身材最小”
             if (!GameInfoUtils.PlayOption(options[optionIndex], out int targetEntityId, out int subOptionId, cardsList =>
             {
-                var candidates = cardsList;
-                if (protectCompCards)
+                var t = preferTargetId != 0 && cardsList != null
+                    ? cardsList.FirstOrDefault(c => c?.GetEntity()?.GetEntityId() == preferTargetId)
+                    : null;
+                if (t == null && preferTargetId == 0 && cardsList != null)
                 {
-                    // 优先卖非阵容卡 → 再卖普通阵容件 → 最后才动锚点卡（祖先自动机等）
-                    // 同一优先级内：刚买入未满 N 回合的排后面（反空转），再按身材从小到大
-                    // 全是锚点卡时照常卖最弱的，不会卡死
-                    var ranked = cardsList
-                        .OrderBy(c =>
-                        {
-                            var ce = c.GetEntity();
-                            if (ce == null) return -1;
-                            int pr = CompStrategyHelper.GetSellPriority(ce.GetCardId());
-                            bool fresh = CompStrategyHelper.IsFreshPurchase(ce.GetEntityId());
-                            return pr * 2 + (fresh ? 1 : 0);
-                        })
-                        .ThenBy(c => (c.GetEntity() == null ? 0 : c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK()))
-                        .ToList();
-                    candidates = ranked;
+                    t = cardsList.Where(c => c?.GetEntity() != null)
+                        .OrderBy(c => c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK())
+                        .FirstOrDefault();
                 }
-                else
-                {
-                    candidates = [.. cardsList.OrderBy(c => c.GetEntity().GetCurrentHealth() + c.GetEntity().GetATK())];
-                }
-                cardsList = candidates;
-                var result = cardsList.FirstOrDefault();
-                return (result != null, result);
+                return (t != null, t);
             }))
             {
+                return false;
+            }
+            // 指定了要卖的随从却没匹配上（典型：状态滞后仍在按旧场面挑，或 PlayOption 走 Subs 分支不调用回调）：
+            // 绝不能退而卖列表里“身材最小”的随从——那会绕过保护规则，把核心/亡语/复生/大身材一个个卖光
+            if (preferTargetId != 0 && targetEntityId != preferTargetId)
+            {
+                LogPrintUtils.Info(Utils.GetCallingMethod(),
+                    $"卖牌目标已不在可选列表（场面状态可能滞后），本次不卖 target={preferTargetId} got={targetEntityId}");
                 return false;
             }
 
             var targetEntity = gameState.GetEntity(targetEntityId);
             LogPrintUtils.Info(Utils.GetCallingMethod(), $"卖出卡牌【{targetEntity.GetName()}】");
-            if (protectCompCards && CompStrategyHelper.IsFreshPurchase(targetEntityId))
-                LogPrintUtils.Info(Utils.GetCallingMethod(), "（这张是本回合刚买入的，场上已无更合适的对象）");
             LogPrintUtils.Info(Utils.GetCallingMethod(), $"剩余铸币：{GameInfoUtils.OwnMana}");
+            LastRuleInfo = targetEntity.GetName() ?? "";
             SubmitOption(gameState, optionIndex, targetEntityId, subOptionId);
-            // 执行质量埋点：只统计"满场腾位置"造成的卖出，摆烂清场不计
-            if (protectCompCards)
-                CompStrategyHelper.RecordSell(targetEntity != null ? targetEntity.GetCardId() : null);
-            // 反空转：所有卖出都记（含摆烂清场），供买入侧判断"这张是不是刚卖掉的"
-            CompStrategyHelper.NoteSell(targetEntity != null ? targetEntity.GetCardId() : null);
             return true;
         }
 
@@ -425,18 +617,15 @@ namespace HsBgAI.Tools
         public static bool PlayCard()
         {
             if (!TryGetOptions(out var gameState, out var options)) return false;
+            SyncRuleTurnState();
             List<Card> ownHands = GameInfoUtils.OwnHands;
             if (ownHands == null) return false;
             var ownMinions = GameInfoUtils.OwnMinions;
             if (ownMinions == null || GameInfoUtils.EnemyMinions == null)
                 return false;
-
-            // 站位校验用：打印当前场面从左到右的顺序，配合"使用卡牌...站位【最左】"即可确认落位
-            if (CompStrategyHelper.IsActive(gameState) && PluginConfig.enableCompPosition.Value && ownMinions.Count > 0)
-                LogPrintUtils.Info(Utils.GetCallingMethod(),
-                    $"当前场面顺序：{string.Join(" | ", ownMinions.Select(c => c.GetEntity()?.GetName() ?? "?"))}");
-
-            foreach (Card ownHandCard in ownHands.Where(c => c != null))
+            // 出牌顺序：先经济/发现 → 再铺场/召唤 → 普通 → 消耗 → 全队增益（同优先级保持手牌原顺序）
+            bool saving = IsSavingForUpgrade();
+            foreach (Card ownHandCard in ownHands.Where(c => c != null).OrderBy(c => RuleHeuristics.PlayPriority(c)))
             {
                 var entity = ownHandCard.GetEntity();
                 if (entity == null)
@@ -444,10 +633,13 @@ namespace HsBgAI.Tools
                     LogPrintUtils.Error(Utils.GetCallingMethod(), $"发现空实体手牌: {ownHandCard}");
                     continue;
                 }
+                // 攒钱升本期间只打 0 费牌，其他手牌留到下回合
+                if (saving && CardCost(ownHandCard) > 0) continue;
                 if (ownMinions.Count >= 7 && entity.IsMinion())
                 {
-                    LogPrintUtils.Info(Utils.GetCallingMethod(), "场面满了，先卖一个随从");
-                    SellCardWhenFull();
+                    // 满场不再自动卖随从凑位：交给规则链的 SellCardWhenFull 按“更强才换”节制处理
+                    LogPrintUtils.Info(Utils.GetCallingMethod(), $"场面已满，跳过随从【{entity.GetName()}】");
+                    continue;
                 }
 
                 int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, ownHandCard);
@@ -456,44 +648,66 @@ namespace HsBgAI.Tools
 
                 if (!GameInfoUtils.PlayOption(options[optionIndex], out int targetEntityId, out int subOptionId, cards =>
                 {
-                    var result = cards.FirstOrDefault();
-                    return (true, result);
+                    var result = RuleHeuristics.PickTarget(ownHandCard, cards);
+                    // 无目标牌（位面望远镜/酒馆法术等走 Main 且 Targets 为空的选项）必须放行：
+                    // 之前只判 result != null 会把所有无目标手牌判成“打不出”，金币白花、整回合空转
+                    bool noTargetNeeded = cards == null || cards.Count == 0;
+                    return (result != null || noTargetNeeded, result);
                 }))
                 {
                     continue;
                 }
-                // ===== 独立改造项目：阵容站位 =====
-                // 亡语引擎/圣盾件插最左（先死先触发、先挨刀），倍率件走默认最右（最后被打）
-                int position = 0;
-                if (entity.IsMinion() && CompStrategyHelper.IsActive(gameState))
-                    position = CompStrategyHelper.GetPlayPosition(entity.GetCardId());
-
+                int pos = entity.IsMinion() ? RuleHeuristics.ChooseInsertPosition(ownHandCard, ownMinions) : 0;
                 var targetEntity = gameState.GetEntity(targetEntityId);
-                var targetInfo = targetEntity != null ? $" 目标【{targetEntity.GetName()}】" : "";
-                var posInfo = position != 0 ? $" 站位【{CompStrategyHelper.DescribePosition(position)}】" : "";
-                LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用卡牌【{entity.GetName()}】{targetInfo}{posInfo}");
-                SubmitOption(gameState, optionIndex, targetEntityId, subOptionId, position);
+                string targetInfo = targetEntity != null ? $" 目标【{targetEntity.GetName()}】" : "";
+                LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用卡牌【{entity.GetName()}】{targetInfo}{(entity.IsMinion() ? $" 站位={pos}" : "")}");
+                LastRuleInfo = (entity.GetName() ?? "") + (targetEntity != null ? "→" + targetEntity.GetName() : "");
+                if (entity.IsMinion()) _rulePlayedThisTurn.Add(entity.GetEntityId());
+                SubmitOption(gameState, optionIndex, targetEntityId, subOptionId, pos);
                 return true;
             }
             return false;
         }
 
         /// <summary>
-        /// 刷新商店
+        /// 刷新商店：旧规则要求敌方场面为空且留 1 币，整局几乎不触发；
+        /// 改为“没有值得买的牌 + 余钱还够再买一只（刷新后剩 ≥2 币）时主动刷新”，每回合最多 2 次。
         /// </summary>
         /// <returns></returns>
         public static bool Refresh()
         {
             if (!TryGetOptions(out var gameState, out var options)) return false;
-            if (GameInfoUtils.RefreshButtonCard == null) return false;
-            List<Card> enemyMinions = GameInfoUtils.EnemyMinions;
-            if (enemyMinions == null) return false;
-            if (enemyMinions.Count > 0 || GameInfoUtils.OwnMana - GameInfoUtils.RefreshButtonCard.GetEntity().GetCost() <= 0)
-                return false;
+            if (GameInfoUtils.RefreshButtonCard?.GetEntity() == null) return false;
+            SyncRuleTurnState();
+            if (IsSavingForUpgrade()) return false;
+            if (_ruleRefreshCount >= RuleTuning.RefreshMax) return false;
+
+            int cost = CardCost(GameInfoUtils.RefreshButtonCard);
+            if (cost <= 0) cost = 1;
+            int mana = GameInfoUtils.OwnMana;
+            if (mana - cost < RuleTuning.RefreshReserve) return false;
+
+            // 商店里还有买得起且值得买的牌 → 先买，不刷新
+            var ctx = RuleHeuristics.BuildCompContext(GameInfoUtils.OwnMinions, GameInfoUtils.OwnHands);
+            var shop = GameInfoUtils.GetBuyOrSellCards(1);
+            if (shop != null)
+            {
+                foreach (var c in shop)
+                {
+                    var e = c?.GetEntity();
+                    if (e == null) continue;
+                    if (CardCost(c) > mana) continue;
+                    if (GameInfoUtils.GetOptionIndexFromCard(options, c) < 0) continue;
+                    if (RuleHeuristics.IsWorthBuying(e, ctx)) return false;
+                }
+            }
+
             int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, GameInfoUtils.RefreshButtonCard);
             if (optionIndex < 0)
                 return false;
-            LogPrintUtils.Info(Utils.GetCallingMethod(), $"刷新商店...");
+            LogPrintUtils.Info(Utils.GetCallingMethod(), $"刷新商店...（无值得买的牌，余{mana}币，本回合第{_ruleRefreshCount + 1}次）");
+            LastRuleInfo = "刷新商店";
+            _ruleRefreshCount++;
             SubmitOption(gameState, optionIndex);
             return true;
         }
@@ -507,6 +721,8 @@ namespace HsBgAI.Tools
             if (!TryGetOptions(out var gameState, out var options)) return false;
             var ownHeroAbility = GameInfoUtils.OwnHeroAbility;
             if (ownHeroAbility == null) return false;
+            SyncRuleTurnState();
+            if (IsSavingForUpgrade()) return false;
             int optionIndex = GameInfoUtils.GetOptionIndexFromCard(options, ownHeroAbility);
             if (optionIndex == -1) return false;
             if (ownHeroAbility.GetEntity().GetTag(GAME_TAG.EXHAUSTED) != 0 || GameInfoUtils.OwnMana < ownHeroAbility.GetEntity().GetRealTimeCost()) return false;
@@ -522,6 +738,7 @@ namespace HsBgAI.Tools
                 return false;
             var targetEntity = gameState.GetEntity(targetEntityId);
             LogPrintUtils.Info(Utils.GetCallingMethod(), $"使用英雄技能【{ownHeroAbility.GetEntity().GetName()}】 目标 【{targetEntity?.GetName()}】");
+            LastRuleInfo = ownHeroAbility.GetEntity().GetName() ?? "";
             SubmitOption(gameState, optionIndex, targetEntityId, -1);
             return true;
         }

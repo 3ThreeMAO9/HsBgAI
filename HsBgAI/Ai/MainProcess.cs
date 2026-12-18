@@ -1,4 +1,4 @@
-﻿using System.Threading;
+using System.Threading;
 using Blizzard.T5.Services;
 using Cysharp.Threading.Tasks;
 using Hearthstone.Progression;
@@ -527,6 +527,11 @@ namespace HsBgAI.Ai
         {
             if (!GameInfoUtils.IsBattlegroundBattlePhase) return false;
 
+            // 真正结束回合的时点才记 end_turn（此时铸币=本回合最终剩余铸币）：
+            // 之前在没有可执行动作时记，回合中途短暂无牌可打也会记成“结束回合”，
+            // 后面触发的牌/铸币又继续打，导致 end_turn 剩币统计虚高、自动调参被误导
+            try { global::HsBgAI.Ai.Llm.LlmPolicy.RecordRule("end_turn"); } catch { }
+
             LogPrintUtils.Info(Utils.GetCallingMethod(), "切换到对战回合状态");
             _nextState = GameBattleState.BATTLE_TURN;
             return true;
@@ -601,9 +606,13 @@ namespace HsBgAI.Ai
             if (_curStateTimes % 10 != 0) return false;
 
             bool hasAction = GameInfoUtils.OwnHands.Any(item =>
-                item.GetEntity()?.GetCard() is { } card &&
-                GameInfoUtils.CardIsCanBeUsed(card)
-            );
+            {
+                var ent = item?.GetEntity();
+                if (ent?.GetCard() is not { } card || !GameInfoUtils.CardIsCanBeUsed(card)) return false;
+                // 金币不够的牌不算“可操作”：否则 0 币捏着几张高费牌会每 10 秒空转一次
+                try { return ent.GetRealTimeCost() <= GameInfoUtils.OwnMana; }
+                catch { return true; }
+            });
 
             if (hasAction)
             {
@@ -624,26 +633,46 @@ namespace HsBgAI.Ai
         {
             try
             {
-                var actions = new Func<bool>[]
+                // 规则模式：每回合第一次操作前把场面/手牌/商店身材写一行日志（含攻/血），便于复盘
+                try { global::HsBgAI.Ai.Llm.LlmPolicy.LogRuleSceneIfNew(); } catch { }
+
+                // LLM 决策优先：成功执行（或模型选择结束/等待）则本轮不再走规则链；
+                // 未配置、超时、非法 id、熔断时返回 false，自动回退下面的原有规则动作。
+                try
                 {
-                    () =>
-                    BotUtils.Upgrade(),
-                    BotUtils.BuyCard,
-                    BotUtils.SellCardWhenFull,
-                    BotUtils.PlayCard,
-                    BotUtils.Refresh,
-                    BotUtils.UseHeroPower
+                    if (global::HsBgAI.Ai.Llm.LlmPolicy.TryAct())
+                    {
+                        LogPrintUtils.Info(Utils.GetCallingMethod(), "LlmPolicy <==");
+                        return;
+                    }
+                }
+                catch (Exception llmEx)
+                {
+                    LogPrintUtils.Exception(Utils.GetCallingMethod(), llmEx);
+                }
+
+                // 规则模式（llm_config.json mode=rule）下把每个成功动作记入决策日志，供后续分析学习
+                var actions = new (string kind, Func<bool> action)[]
+                {
+                    ("upgrade", () => BotUtils.Upgrade()),
+                    ("sell", BotUtils.SellCardWhenFull),
+                    ("play", BotUtils.PlayCard),
+                    ("buy", BotUtils.BuyCard),
+                    ("refresh", BotUtils.Refresh),
+                    ("hero_power", BotUtils.UseHeroPower)
                 };
 
-                foreach (var action in actions)
+                foreach (var item in actions)
                 {
-                    if (!action.Invoke()) continue;
+                    if (!item.action.Invoke()) continue;
 
-                    LogPrintUtils.Info(Utils.GetCallingMethod(), $"{action.Method.Name} <== 成功");
+                    LogPrintUtils.Info(Utils.GetCallingMethod(), $"{item.action.Method.Name} <== 成功");
+                    try { global::HsBgAI.Ai.Llm.LlmPolicy.RecordRule(item.kind); }
+                    catch (Exception ruleEx) { LogPrintUtils.Exception(Utils.GetCallingMethod(), ruleEx); }
                     return;
                 }
 
-                // 无操作可执行
+                // 无操作可执行（仅本轮空转，可能随后有触发效果给牌/给币，不能据此记“结束回合”）
                 if (!BotUtils.HandCardCanPlay())
                 {
                     LogPrintUtils.Info(Utils.GetCallingMethod(), "等待回合结束...");
