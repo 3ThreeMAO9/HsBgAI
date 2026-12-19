@@ -156,6 +156,16 @@ namespace HsBgAI.Firestone
         /// </summary>
         public bool DetermineUpgradeRound(int currTurn, int currLevel)
         {
+            // 原版模式：严格按火石 basic 曲线“本回合升到下一星”，错过即不补升（与上游 5e831f9 一致）
+            if (RuntimeMode.UseOriginal)
+            {
+                if (heroStrategies == null || currLevel > 6) return false;
+                var basicCurve = heroStrategies.curves?.Find(x => x.id == "basic");
+                if (basicCurve == null) return false;
+                var step = basicCurve.steps?.Find(x => x.turn == currTurn);
+                if (step?.actions == null || step.actions.Count == 0) return false;
+                return step.actions.Any(a => a.type == "level" && a.param == currLevel + 1);
+            }
             if (currLevel >= 6) return false;
             int nextLevel = currLevel + 1;
             if (nextLevel == 5) return currTurn >= RuleTuning.Upgrade5Turn;

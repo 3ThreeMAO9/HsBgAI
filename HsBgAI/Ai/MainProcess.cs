@@ -633,22 +633,26 @@ namespace HsBgAI.Ai
         {
             try
             {
-                // 规则模式：每回合第一次操作前把场面/手牌/商店身材写一行日志（含攻/血），便于复盘
-                try { global::HsBgAI.Ai.Llm.LlmPolicy.LogRuleSceneIfNew(); } catch { }
+                // 原版模式：跳过全部 LLM 层，BotUtils 入口已分流到上游原版实现
+                if (!RuntimeMode.UseOriginal)
+                {
+                    // 规则模式：每回合第一次操作前把场面/手牌/商店身材写一行日志（含攻/血），便于复盘
+                    try { global::HsBgAI.Ai.Llm.LlmPolicy.LogRuleSceneIfNew(); } catch { }
 
-                // LLM 决策优先：成功执行（或模型选择结束/等待）则本轮不再走规则链；
-                // 未配置、超时、非法 id、熔断时返回 false，自动回退下面的原有规则动作。
-                try
-                {
-                    if (global::HsBgAI.Ai.Llm.LlmPolicy.TryAct())
+                    // LLM 决策优先：成功执行（或模型选择结束/等待）则本轮不再走规则链；
+                    // 未配置、超时、非法 id、熔断时返回 false，自动回退下面的原有规则动作。
+                    try
                     {
-                        LogPrintUtils.Info(Utils.GetCallingMethod(), "LlmPolicy <==");
-                        return;
+                        if (global::HsBgAI.Ai.Llm.LlmPolicy.TryAct())
+                        {
+                            LogPrintUtils.Info(Utils.GetCallingMethod(), "LlmPolicy <==");
+                            return;
+                        }
                     }
-                }
-                catch (Exception llmEx)
-                {
-                    LogPrintUtils.Exception(Utils.GetCallingMethod(), llmEx);
+                    catch (Exception llmEx)
+                    {
+                        LogPrintUtils.Exception(Utils.GetCallingMethod(), llmEx);
+                    }
                 }
 
                 // 规则模式（llm_config.json mode=rule）下把每个成功动作记入决策日志，供后续分析学习

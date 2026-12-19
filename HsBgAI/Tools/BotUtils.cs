@@ -95,6 +95,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static ConcedeState CheckConcedeState(int score, out int base_rank)
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.CheckConcedeState(score, out base_rank);
             // 基准分段的起点
             int baseSegment = score / 500 * 500;
             int upperLimit = baseSegment + 350;  // 当段基准+350
@@ -119,6 +120,7 @@ namespace HsBgAI.Tools
         /// </summary>
         public static void EnterBattleGrounds(bool running)
         {
+            if (RuntimeMode.UseOriginal) { BotUtilsOriginal.EnterBattleGrounds(running); return; }
             if (SceneMgr.Get().GetMode() != SceneMgr.Mode.HUB && SceneMgr.Get().GetMode() != SceneMgr.Mode.BACON)
             {
                 LogPrintUtils.Info(Utils.GetCallingMethod(), "当前不在主页面");
@@ -144,6 +146,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static async UniTask<bool> ChooseHero()
         {
+            if (RuntimeMode.UseOriginal) return await BotUtilsOriginal.ChooseHero();
             var mulliganManager = MulliganManager.Get();
             if (mulliganManager == null)
                 return false;
@@ -208,6 +211,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool ChooseBattlegroundCard()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.ChooseBattlegroundCard();
             GameState gameState = GameState.Get();
             if (gameState == null || !gameState.IsInChoiceMode())
                 return false;
@@ -233,6 +237,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool SellAllCard()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.SellAllCard();
             GameState gameState = GameState.Get();
             if (gameState == null)
             {
@@ -262,6 +267,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool Upgrade()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.Upgrade();
             if (!TryGetOptions(out var gameState, out var options)) return false;
             if (GameInfoUtils.UpgradeButtonCard == null) return false;
             bool canUpgrade = FirestoneClient.Instance.DetermineUpgradeRound(GameInfoUtils.BattleTurnCounter, GameInfoUtils.OwnTavernTier);
@@ -295,6 +301,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool BuyCard()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.BuyCard();
             if (!TryGetOptions(out var gameState, out var options)) return false;
             SyncRuleTurnState();
             if (IsSavingForUpgrade()) return false;
@@ -491,6 +498,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool SellCardWhenFull()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.SellCardWhenFull();
             if (!TryGetOptions(out var gameState, out var options)) return false;
             List<Card> sellCards = GameInfoUtils.GetBuyOrSellCards(2);
             if (sellCards == null) return false;
@@ -545,6 +553,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool PlayCard()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.PlayCard();
             if (!TryGetOptions(out var gameState, out var options)) return false;
             SyncRuleTurnState();
             List<Card> ownHands = GameInfoUtils.OwnHands;
@@ -604,6 +613,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool Refresh()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.Refresh();
             if (!TryGetOptions(out var gameState, out var options)) return false;
             if (GameInfoUtils.RefreshButtonCard?.GetEntity() == null) return false;
             SyncRuleTurnState();
@@ -646,6 +656,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool UseHeroPower()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.UseHeroPower();
             if (!TryGetOptions(out var gameState, out var options)) return false;
             var ownHeroAbility = GameInfoUtils.OwnHeroAbility;
             if (ownHeroAbility == null) return false;
@@ -677,6 +688,7 @@ namespace HsBgAI.Tools
         /// <returns></returns>
         public static bool HandCardCanPlay()
         {
+            if (RuntimeMode.UseOriginal) return BotUtilsOriginal.HandCardCanPlay();
             GameState gameState = GameState.Get();
             if (gameState == null)
             {
